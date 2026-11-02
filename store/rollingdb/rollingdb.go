@@ -287,6 +287,17 @@ func (rdb *RollingDB) Delete(key []byte) error {
 	return nil
 }
 
+// StopCompaction waits up to timeout for a running compaction to finish and keeps new
+// ones from starting. It returns false if a compaction is still running.
+func (rdb *RollingDB) StopCompaction(timeout time.Duration) bool {
+	select {
+	case rdb.compactC <- struct{}{}:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
 func (rdb *RollingDB) Close() {
 	for _, dbLayer := range rdb.layers {
 		dbLayer.db.Close()

@@ -10,6 +10,7 @@ import (
 	"path"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -150,20 +151,28 @@ func runStart(cmd *cobra.Command, args []string) {
 
 	n := node.NewNode(params)
 
-	c := make(chan os.Signal)
-	signal.Notify(c, os.Interrupt)
-	done := make(chan struct{})
-	go func() {
-		<-c
-		signal.Stop(c)
-		cancel()
-		network.Stop()
-		// Wait at most 5 seconds before forcefully shutting down.
-		<-time.After(time.Duration(5) * time.Second)
-		close(done)
-	}()
-
 	n.Start(ctx)
+
+	// Trap Ctrl+C and SIGTERM (e.g. docker stop). A second signal exits immediately.
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		sig := <-sigs
+		log.Infof("Received %v, shutting down. Send it again to exit immediately.", sig)
+		go func() {
+			sig := <-sigs
+			log.Warnf("Received %v again, exiting immediately", sig)
+			os.Exit(1)
+		}()
+
+		cancel()
+		if network != nil {
+			network.Stop()
+		}
+		if networkOld != nil {
+			networkOld.Stop()
+		}
+	}()
 
 	if viper.GetBool(common.CfgProfEnabled) {
 		go func() {
@@ -175,15 +184,43 @@ func runStart(cmd *cobra.Command, args []string) {
 		go memoryCleanupRoutine()
 	}
 
+	nodeStopped := make(chan struct{})
 	go func() {
 		n.Wait()
-		close(done)
+		close(nodeStopped)
 	}()
 
-	<-done
+	select {
+	case <-nodeStopped:
+	case <-ctx.Done():
+	}
+
+	deadline := time.Now().Add(shutdownTimeout)
+	select {
+	case <-nodeStopped:
+		log.Infof("Node stopped")
+		closeDBs(db, rdb, time.Until(deadline))
+	case <-time.After(time.Until(deadline)):
+		// Something may still write, so leave the DBs open; LevelDB recovers from its journal.
+		log.Warnf("Node did not stop within %v, exiting without closing the databases", shutdownTimeout)
+	}
+
 	log.Infof("")
 	log.Infof("Graceful exit.")
 	printExitBanner()
+}
+
+// shutdownTimeout bounds the whole shutdown, kept under Docker's default 10s stop timeout.
+const shutdownTimeout = 8 * time.Second
+
+func closeDBs(db *backend.LDBDatabase, rdb *rollingdb.RollingDB, timeout time.Duration) {
+	if !rdb.StopCompaction(timeout) {
+		log.Warnf("State compaction is still running, exiting without closing the databases")
+		return
+	}
+	rdb.Close() // rolling layers only
+	db.Close()  // main and ref DBs
+	log.Infof("Databases closed")
 }
 
 func loadOrCreateKey() (*crypto.PrivateKey, error) {
