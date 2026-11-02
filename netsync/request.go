@@ -211,6 +211,8 @@ func (rm *RequestManager) recoveryModeLoop() {
 
 	for {
 		select {
+		case <-rm.ctx.Done():
+			return
 		case <-rm.recoveryModeTicker.C:
 			rm.attemptToRunRecoveryMode()
 		}
